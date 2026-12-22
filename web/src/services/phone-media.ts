@@ -1,4 +1,6 @@
+import { t } from '../i18n'
 import { phoneService } from './phone'
+import { defaultPhoneAudio, microphoneConstraints, microphoneOptions, readPhoneAudio, relayAudio, supportsOpus, type PhoneAudio } from './phone-audio'
 
 export type PhoneMediaState = 'idle' | 'requesting' | 'connecting' | 'connected' | 'disconnected' | 'failed'
 
@@ -8,6 +10,7 @@ type MediaCallbacks = {
 }
 
 export type PhoneMediaDependencies = {
+  audioSettings?: () => PhoneAudio
   secureContext: () => boolean
   getUserMedia: (constraints: MediaStreamConstraints) => Promise<MediaStream>
   createPeer: () => RTCPeerConnection
@@ -29,6 +32,7 @@ const ICE_GATHERING_TIMEOUT_MS = 10_000
 const MEDIA_CONNECTION_TIMEOUT_MS = 15_000
 
 export class PhoneMediaController {
+  private settings: PhoneAudio = defaultPhoneAudio
   private microphone: MediaStream | null = null
   private peer: RTCPeerConnection | null = null
   private readonly audio: HTMLAudioElement
@@ -49,12 +53,17 @@ export class PhoneMediaController {
     let peer: RTCPeerConnection | null = null
     let answer: Awaited<ReturnType<typeof phoneService.createMedia>> | null = null
     try {
+      const settings = this.dependencies.audioSettings?.() ?? defaultPhoneAudio
+      if (microphoneOptions.some(key => settings[key] !== this.settings[key])) {
+        this.releaseMicrophone()
+      }
+      this.settings = settings
       const microphone = useMicrophone ? await this.getMicrophone() : null
       peer = this.createPeer(microphone)
       this.replacePeer(peer)
       const offer = await this.createOffer(peer)
       this.callbacks.onState('connecting')
-      answer = await this.dependencies.createMedia(offer)
+      answer = await this.dependencies.createMedia(offer, relayAudio(settings))
       await peer.setRemoteDescription({ type: 'answer', sdp: answer.sdp })
       await waitForMediaConnection(peer, this.dependencies)
       return { mediaId: answer.media_id, lease: answer.lease }
@@ -82,19 +91,14 @@ export class PhoneMediaController {
 
   private assertSecureContext() {
     if (!this.dependencies.secureContext()) {
-      throw new Error('浏览器未处于受信任的 HTTPS 安全上下文，无法启用麦克风')
+      throw new Error(t('calls.media.httpsRequired'))
     }
   }
 
   private async getMicrophone() {
     if (this.microphone?.active) return this.microphone
     this.microphone = await this.dependencies.getUserMedia({
-      audio: {
-        channelCount: 1,
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true
-      },
+      audio: microphoneConstraints(this.settings),
       video: false
     })
     return this.microphone
@@ -106,7 +110,7 @@ export class PhoneMediaController {
       const transceiver = microphone
         ? this.addMicrophone(peer, microphone)
         : peer.addTransceiver('audio', { direction: 'recvonly' })
-      this.preferPCMU(transceiver)
+      this.preferAudioCodec(transceiver)
       peer.addEventListener('track', (event) => this.attachRemoteAudio(event))
       peer.addEventListener('connectionstatechange', () => this.reportPeerState(peer))
       return peer
@@ -118,17 +122,19 @@ export class PhoneMediaController {
 
   private addMicrophone(peer: RTCPeerConnection, microphone: MediaStream) {
     const track = microphone.getAudioTracks()[0]
-    if (!track) throw new Error('浏览器没有返回可用的麦克风音轨')
+    if (!track) throw new Error(t('calls.media.noTrack'))
     const sender = peer.addTrack(track, microphone)
     const transceiver = peer.getTransceivers().find((item) => item.sender === sender)
-    if (!transceiver) throw new Error('浏览器未创建麦克风 WebRTC transceiver')
+    if (!transceiver) throw new Error(t('calls.media.noTransceiver'))
     return transceiver
   }
 
-  private preferPCMU(transceiver: RTCRtpTransceiver) {
+  private preferAudioCodec(transceiver: RTCRtpTransceiver) {
     const capabilities = typeof RTCRtpSender === 'undefined' ? null : RTCRtpSender.getCapabilities?.('audio')
     if (!transceiver.setCodecPreferences) return
-    const codecs = selectPCMUCodecs(capabilities)
+    const codecs = this.settings.wideband
+      ? capabilities?.codecs.filter(codec => codec.mimeType.toLowerCase() === 'audio/opus') || []
+      : selectPCMUCodecs(capabilities)
     if (codecs.length > 0) transceiver.setCodecPreferences(codecs)
   }
 
@@ -136,8 +142,9 @@ export class PhoneMediaController {
     await peer.setLocalDescription(await peer.createOffer())
     await waitForICEGathering(peer, this.dependencies)
     const sdp = peer.localDescription?.sdp
-    if (!sdp) throw new Error('浏览器未生成 WebRTC SDP offer')
-    if (!supportsPCMU(sdp)) throw new Error('当前浏览器未提供 PCMU/8000 音频能力')
+    if (!sdp) throw new Error(t('calls.media.noSdp'))
+    if (this.settings.wideband && !supportsOpus(sdp)) throw new Error(t('calls.audio.noOpus'))
+    if (!this.settings.wideband && !supportsPCMU(sdp)) throw new Error(t('calls.media.noPcmu'))
     return sdp
   }
 
@@ -151,7 +158,7 @@ export class PhoneMediaController {
     const stream = event.streams[0] || new MediaStream([event.track])
     this.audio.srcObject = stream
     void this.audio.play().catch((error) => {
-      this.callbacks.onError(toMediaError(error, '浏览器阻止了远端音频播放'))
+      this.callbacks.onError(toMediaError(error, t('calls.media.playbackBlocked')))
     })
   }
 
@@ -202,7 +209,7 @@ function waitForICEGathering(peer: RTCPeerConnection, dependencies: PhoneMediaDe
   if (peer.iceGatheringState === 'complete') return Promise.resolve()
   return new Promise<void>((resolve, reject) => {
     const timeout = dependencies.setTimer(
-      () => finish(new Error('WebRTC ICE 候选收集超时')),
+      () => finish(new Error(t('calls.media.iceTimeout'))),
       ICE_GATHERING_TIMEOUT_MS
     )
     const onChange = () => {
@@ -220,6 +227,7 @@ function waitForICEGathering(peer: RTCPeerConnection, dependencies: PhoneMediaDe
 
 function browserMediaDependencies(): PhoneMediaDependencies {
   return {
+    audioSettings: () => readPhoneAudio(window.localStorage),
     secureContext: () => isTrustedHTTPSContext(
       window.location.protocol,
       window.isSecureContext,
@@ -228,7 +236,7 @@ function browserMediaDependencies(): PhoneMediaDependencies {
     getUserMedia: (constraints) => navigator.mediaDevices.getUserMedia(constraints),
     createPeer: () => new RTCPeerConnection(),
     createAudio: () => new Audio(),
-    createMedia: (sdp) => phoneService.createMedia(sdp),
+    createMedia: (sdp, audio) => phoneService.createMedia(sdp, audio),
     releaseMedia: (mediaId, lease) => phoneService.releaseMedia(mediaId, lease),
     setTimer: (handler, timeout) => window.setTimeout(handler, timeout),
     clearTimer: (timer) => window.clearTimeout(timer)
@@ -239,13 +247,13 @@ function waitForMediaConnection(peer: RTCPeerConnection, dependencies: PhoneMedi
   if (peer.connectionState === 'connected') return Promise.resolve()
   return new Promise<void>((resolve, reject) => {
     const timeout = dependencies.setTimer(
-      () => finish(new Error('听筒连接超时，请检查浏览器到 HiDeck 的 UDP 媒体通道')),
+      () => finish(new Error(t('calls.media.connectTimeout'))),
       MEDIA_CONNECTION_TIMEOUT_MS
     )
     const onChange = () => {
       if (peer.connectionState === 'connected') finish()
       else if (peer.connectionState === 'failed' || peer.connectionState === 'closed') {
-        finish(new Error('听筒媒体连接失败，请检查浏览器到 HiDeck 的 UDP 媒体通道'))
+        finish(new Error(t('calls.media.connectFailed')))
       }
     }
     const finish = (error?: Error) => {
@@ -266,5 +274,5 @@ function toMediaError(error: unknown, fallback: string) {
 function mediaCleanupError(primary: unknown, cleanup: unknown) {
   const primaryMessage = primary instanceof Error ? primary.message : String(primary)
   const cleanupMessage = cleanup instanceof Error ? cleanup.message : String(cleanup)
-  return new Error(`${primaryMessage}；服务端媒体清理失败：${cleanupMessage}`, { cause: primary })
+  return new Error(t('calls.media.cleanupFailed', { original: primaryMessage, cleanup: cleanupMessage }), { cause: primary })
 }

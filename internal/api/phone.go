@@ -15,10 +15,6 @@ import (
 
 const maxPhoneRequestBytes = 1 << 20
 
-type phoneMediaRequest struct {
-	SDP string `json:"sdp"`
-}
-
 type phoneCallRequest struct {
 	DeviceID string `json:"device_id"`
 	Callee   string `json:"callee"`
@@ -47,6 +43,7 @@ func (s *Server) registerPhoneRoutes(api *gin.RouterGroup) {
 	api.POST("/phone/media", s.handlePhoneMedia)
 	api.DELETE("/phone/media/:media_id", s.handlePhoneMediaCancel)
 	api.POST("/phone/calls", s.handlePhoneStartCall)
+	api.POST("/phone/devices/:device_id/announcements", s.handlePhoneAnnouncement)
 	api.GET("/phone/calls/active", s.handlePhoneActiveCalls)
 	api.POST("/phone/calls/:call_id/answer", s.handlePhoneAnswer)
 	api.POST("/phone/calls/:call_id/reject", s.handlePhoneReject)
@@ -140,11 +137,11 @@ func (s *Server) handlePhoneMedia(c *gin.Context) {
 	if !s.requirePhone(c) {
 		return
 	}
-	var request phoneMediaRequest
+	var request phone.BrowserOffer
 	if !decodePhoneJSON(c, &request) {
 		return
 	}
-	answer, err := s.phone.CreateMedia(c.Request.Context(), s.authSnapshot().Username, request.SDP, c.Request.Host)
+	answer, err := s.phone.CreateBrowserMedia(c.Request.Context(), phone.MediaRequest{Owner: s.authSnapshot().Username, BrowserOffer: request, AccessHost: c.Request.Host})
 	if err != nil {
 		s.respondPhoneError(c, err)
 		return

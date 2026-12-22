@@ -18,6 +18,11 @@ type fakeController struct {
 	dataInterface   string
 	connectHook     func()
 	disconnectHook  func()
+	commitHook      func()
+	abortHook       func()      // a prepared connect torn down
+	commitErrs      []error     // returned by the next commits, one each
+	connectedHook   func() bool // answers IsConnected when set
+	fullConnects    int         // Connect calls, not prepared ones
 	configChanged   bool
 	appliedConfig   config.DeviceConfig
 	publicIPStarted chan struct{}
@@ -30,11 +35,41 @@ func (f *fakeController) ApplyNetworkConfig(cfg config.DeviceConfig) (bool, erro
 }
 
 func (f *fakeController) Connect() error {
+	f.fullConnects++
 	if f.connectHook != nil {
 		f.connectHook()
 	}
 	f.connected = f.connErr == nil
 	return f.connErr
+}
+
+// PrepareConnect runs the connect hook as the slow part; commit connects.
+func (f *fakeController) PrepareConnect() (func() error, func() error, error) {
+	if f.connectHook != nil {
+		f.connectHook()
+	}
+	if f.connErr != nil {
+		return nil, nil, f.connErr
+	}
+	return func() error {
+			if f.commitHook != nil {
+				f.commitHook()
+			}
+			if len(f.commitErrs) > 0 {
+				err := f.commitErrs[0]
+				f.commitErrs = f.commitErrs[1:]
+				if err != nil {
+					return err
+				}
+			}
+			f.connected = true
+			return nil
+		}, func() error {
+			if f.abortHook != nil {
+				f.abortHook()
+			}
+			return nil
+		}, nil
 }
 
 func (f *fakeController) Disconnect() error {
@@ -44,7 +79,12 @@ func (f *fakeController) Disconnect() error {
 	f.connected = false
 	return nil
 }
-func (f *fakeController) IsConnected() bool { return f.connected }
+func (f *fakeController) IsConnected() bool {
+	if f.connectedHook != nil {
+		return f.connectedHook()
+	}
+	return f.connected
+}
 func (f *fakeController) DataInterface() string {
 	if f.dataInterface != "" {
 		return f.dataInterface
@@ -130,21 +170,28 @@ type dynamicInterfaceMapperStub struct {
 	enabled     bool
 	validateErr error
 	addErr      error
-	removeErr   error
-	events      *[]string
-	adds        []string
-	removes     []string
+	// addErrOnCall > 0 时只让第 N 次 Add 失败（1 起）；为 0 则每次都失败。
+	addErrOnCall int
+	addCalls     int
+	removeErr    error
+	events       *[]string
+	adds         []string
+	removes      []string
 }
 
 func (s *dynamicInterfaceMapperStub) Enabled() bool     { return s.enabled }
 func (s *dynamicInterfaceMapperStub) SetEnabled(v bool) { s.enabled = v }
 func (s *dynamicInterfaceMapperStub) Validate() error   { return s.validateErr }
 func (s *dynamicInterfaceMapperStub) Add(_ context.Context, deviceID, iface string) error {
+	s.addCalls++
 	s.adds = append(s.adds, deviceID+":"+iface)
 	if s.events != nil {
 		*s.events = append(*s.events, "map-add")
 	}
-	return s.addErr
+	if s.addErr != nil && (s.addErrOnCall == 0 || s.addErrOnCall == s.addCalls) {
+		return s.addErr
+	}
+	return nil
 }
 func (s *dynamicInterfaceMapperStub) Remove(_ context.Context, deviceID string) error {
 	s.removes = append(s.removes, deviceID)
@@ -168,10 +215,12 @@ func TestWorkerNetworkLifecycleMapsActualDataInterface(t *testing.T) {
 	if err := worker.StartNetwork(); err != nil {
 		t.Fatalf("StartNetwork() error = %v", err)
 	}
-	if strings.Join(events, ",") != "connect,map-add" {
+	// 动态接口映射提前到 Connect() 之前，避免 netifd 的 add_dynamic 把刚配好的
+	// 地址冲掉；连接成功后仍会再 ensure 一次，映射器按 deviceID 记忆、幂等。
+	if strings.Join(events, ",") != "map-add,connect,map-add" {
 		t.Fatalf("start events = %v", events)
 	}
-	if len(mapper.adds) != 1 || mapper.adds[0] != "wwan0:qmimux7" {
+	if len(mapper.adds) != 2 || mapper.adds[0] != "wwan0:qmimux7" || mapper.adds[1] != "wwan0:qmimux7" {
 		t.Fatalf("mapper adds = %v", mapper.adds)
 	}
 	events = events[:0]
@@ -184,7 +233,8 @@ func TestWorkerNetworkLifecycleMapsActualDataInterface(t *testing.T) {
 }
 
 func TestWorkerStartNetworkRollsBackConnectionWhenMappingFails(t *testing.T) {
-	mapper := &dynamicInterfaceMapperStub{enabled: true, addErr: errors.New("ubus failed")}
+	// 拨号前那次映射成功、连接后那次失败：回滚路径必须照旧断开承载。
+	mapper := &dynamicInterfaceMapperStub{enabled: true, addErr: errors.New("ubus failed"), addErrOnCall: 2}
 	pool := NewPoolWithDynamicInterfaceMapper(&config.Config{}, mapper)
 	controller := &fakeController{dataInterface: "wwan0"}
 	worker := &Worker{ID: "wwan0", Pool: pool, netOverride: controller}
@@ -195,6 +245,28 @@ func TestWorkerStartNetworkRollsBackConnectionWhenMappingFails(t *testing.T) {
 	}
 	if controller.connected {
 		t.Fatal("controller remained connected after mapping failure")
+	}
+}
+
+// 拨号前的映射就失败时不该去连接承载：地址还没配上，连接只会让 netifd 再
+// flush 一次，也没有可回滚的东西。
+func TestWorkerStartNetworkFailsBeforeConnectingWhenPreConnectMappingFails(t *testing.T) {
+	mapper := &dynamicInterfaceMapperStub{enabled: true, addErr: errors.New("ubus failed"), addErrOnCall: 1}
+	pool := NewPoolWithDynamicInterfaceMapper(&config.Config{}, mapper)
+	connects := 0
+	controller := &fakeController{
+		dataInterface: "wwan0",
+		connectHook:   func() { connects++ },
+	}
+	worker := &Worker{ID: "wwan0", Pool: pool, netOverride: controller}
+
+	err := worker.StartNetwork()
+	if err == nil || !strings.Contains(err.Error(), "ubus failed") {
+		t.Fatalf("StartNetwork() error = %v", err)
+	}
+	if controller.connected || connects != 0 {
+		t.Fatalf("mapping failure must happen before connecting: connected=%v connects=%d",
+			controller.connected, connects)
 	}
 }
 

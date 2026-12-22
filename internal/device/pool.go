@@ -151,6 +151,17 @@ type Worker struct {
 	qmiUSBNeedsReauthorize  atomic.Bool
 	cellularRadioSuppressed atomic.Bool
 
+	// qmiBootGateReady 记录「模组自报开机完成」的起始时间：CPIN READY 之后
+	// 还要连续稳定一段窗口才允许打开控制口（见 qmi_boot_gate.go）。
+	qmiBootGateMu    sync.Mutex
+	qmiBootGateReady time.Time
+
+	// AT 口活性缓存：配置/快照里的主 AT 口可能在模组异常复位后失效，需要在
+	// 本设备的候选串口里重新探测（见 at_port_live.go）。
+	atPortLiveMu sync.Mutex
+	atPortLive   string
+	atPortLiveAt time.Time
+
 	operatorScanMu      sync.Mutex
 	operatorScanCurrent OperatorScanResult
 	operatorScanCancel  context.CancelFunc
@@ -174,6 +185,9 @@ type Worker struct {
 	uimIndicationsReady atomic.Bool  // worker 完成启动注册后才处理 UIM 事件触发的重扫/重载
 	// switchEvents receives UIM indications for the active eSIM switch; nil outside switch convergence.
 	switchEvents atomic.Pointer[switchEventSource]
+	// Protected by the device transition lock. Identity can be ready while
+	// policy and phone recovery for this exact SIM are still outstanding.
+	pendingSwitchRecovery *policyOwner
 }
 
 type workerLifecycleOwner struct {
@@ -187,6 +201,16 @@ type Pool struct {
 	// live on the Worker alone (hideck#94: 173 resets about 38 s apart).
 	qmiUSBUnsticksMu sync.Mutex
 	qmiUSBUnsticks   map[string]*qmiUSBUnstickRecord
+
+	// qmiWedgeReboots 记录每个 USB 路径最近一次「CTL 失步 → AT+CFUN=1,1 模组
+	// 复位」。与 qmiUSBUnsticks 同理：复位后 Worker 会被重建，冷却必须挂在
+	// Pool 上，否则新 Worker 会立刻再来一次。
+	qmiWedgeRebootsMu sync.Mutex
+	qmiWedgeReboots   map[string]*qmiWedgeRebootRecord
+
+	// modemPostResetAt 记录每个 USB 路径最近一次「我们自己主动复位模组」的时刻。
+	modemPostResetMu sync.Mutex
+	modemPostResetAt map[string]time.Time
 
 	mbnService      *mbn.Service
 	outboundLimiter OutboundLimiter
@@ -218,6 +242,15 @@ type Pool struct {
 	voWiFiStartsLive          map[*VoWiFiStartTask]struct{} // launched, command not returned yet (replaced ones too)
 	policyTransitionsMu       sync.Mutex
 	policyTransitions         map[string]*policyTransition
+	cardPolicyCommitsMu       sync.Mutex
+	cardPolicyCommits         map[string]*sync.Mutex // by canonical ICCID; see cardPolicyCommitFor
+	cardPolicyClaims          map[string]map[*CardPolicyFieldClaim]struct{}
+	policyPendingMu           sync.Mutex
+	policyPending             map[string]*pendingPolicyApply
+	policyPendingRoundHook    func() // tests: runs before each continued round
+	policyPendingEndHook      func() // tests: runs before a continuation checks whether to end
+	dataStartRegisteredHook   func() // tests: runs after a policy data start's registration wait
+	airplanePreparedHook      func() // tests: runs after flight mode stopped registration, before the effect
 	ctx                       context.Context
 	cancel                    context.CancelFunc
 	dataConnectHandlersMu     sync.RWMutex
@@ -248,7 +281,17 @@ type Pool struct {
 	switchingDevices map[string]bool
 	switchContexts   map[string]esimSwitchContext
 	switchTokens     map[string]uint64
-	switchSeq        uint64
+	// switchWatches: per device, one watch for each SwitchESIMProfileAndWait
+	// waiting there, with the outcome of each switch begun meanwhile, by token.
+	// Under switchMu.
+	switchWatches map[string][]*esimSwitchWatch
+	switchSeq     uint64
+	// switchWaitPollHook, for tests, runs in SwitchESIMProfileAndWait before
+	// each observation of its switch, outside the transition lock.
+	switchWaitPollHook func()
+	// switchWaitObserveHook, for tests, runs inside an observation, holding the
+	// transition lock, between reading the epoch and reading the outcome.
+	switchWaitObserveHook func()
 
 	lebaraRecoverMu sync.Mutex
 	lebaraRecover   map[string]*lebaraUKIdentityRecoverState
@@ -1729,7 +1772,14 @@ func (p *Pool) refreshIdentityAndApplyCardPolicy(worker *Worker, reason string) 
 		if identityErr == nil {
 			if worker.CurrentICCID() != "" {
 				policyResult := p.resolveAndApplyPolicy(worker, reason)
-				if policyResult.Err != nil {
+				switch {
+				case policyResult.Reason == "radio_off_failed":
+					// A failed radio-off is the policy's failure, not the identity's:
+					// the loops that retry identity failures, and may rebuild the
+					// Worker, must not retry it (hideck#132 review round 4: no new
+					// automatic retries).
+					logger.Warn("身份刷新后应用卡策略：关射频失败", "device", worker.ID, "reason", reason, "err", policyResult.Err)
+				case policyResult.Err != nil:
 					refreshErr = fmt.Errorf("应用卡策略: %w", policyResult.Err)
 				}
 			}
@@ -1757,24 +1807,44 @@ func (p *Pool) applyNetworkPreference(worker *Worker) error {
 	if worker == nil {
 		return fmt.Errorf("worker 不存在")
 	}
+	cfg := p.workerConfig(worker)
+	if err := p.ensureRegistrationForNetworkPreference(worker, cfg); err != nil {
+		return err
+	}
+	// Not an owned effect: nothing rechecked the decision since the wait, so
+	// the start checks registration and the radio suppression again, as before.
+	return p.networkPreferenceEffect(worker, cfg, false)
+}
+
+// ensureRegistrationForNetworkPreference waits for cellular registration when
+// data is wanted: the slow part of applying the network preference.
+func (p *Pool) ensureRegistrationForNetworkPreference(worker *Worker, cfg config.DeviceConfig) error {
+	if !cfg.NetworkEnabled || worker.NetworkController() == nil {
+		return nil
+	}
+	if worker.MBIMCore != nil {
+		return worker.EnsureMBIMRegistration(p.ctx, true)
+	}
+	if worker.QMICore != nil {
+		return worker.EnsureQMIRegistration(p.ctx, true)
+	}
+	return nil
+}
+
+// networkPreferenceEffect connects or disconnects data as cfg asks, once
+// registration is in place. An owned effect, whose decision was rechecked after
+// the wait, passes owned: it waits for no registration, and a dial on a
+// controller that can prepare one is prepared outside the effect instead.
+func (p *Pool) networkPreferenceEffect(worker *Worker, cfg config.DeviceConfig, owned bool) error {
 	nc := worker.NetworkController()
 	if nc == nil {
-		if worker.Config.NetworkEnabled {
+		if cfg.NetworkEnabled {
 			return fmt.Errorf("当前设备缺少数据面能力")
 		}
 		return nil
 	}
 
-	if worker.Config.NetworkEnabled {
-		if worker.MBIMCore != nil {
-			if err := worker.EnsureMBIMRegistration(p.ctx, true); err != nil {
-				return err
-			}
-		} else if worker.QMICore != nil {
-			if err := worker.EnsureQMIRegistration(p.ctx, true); err != nil {
-				return err
-			}
-		}
+	if cfg.NetworkEnabled {
 		if p.IsVoWiFiActive(worker.ID) {
 			logger.Info("设备当前处于 VoWiFi 模式，跳过自动连接数据网络", "device", worker.ID)
 			return nil
@@ -1782,12 +1852,15 @@ func (p *Pool) applyNetworkPreference(worker *Worker) error {
 		if nc.IsConnected() {
 			if err := p.ensureDynamicInterfaceMapping(p.ctx, worker); err != nil {
 				disconnectErr := nc.Disconnect()
-				return errors.Join(fmt.Errorf("OpenWrt 动态接口映射失败: %w", err), disconnectErr)
+				return errors.Join(fmt.Errorf("%w: %w", errDataInterfaceMapping, err), disconnectErr)
 			}
 			p.refreshIPs(worker, true)
 			return nil
 		}
-		if err := worker.StartNetwork(); err != nil {
+		if _, staged := nc.(stagedConnector); owned && staged {
+			return errDataStartNeedsPrepare // connected when checked, down since
+		}
+		if err := worker.startNetwork(!owned); err != nil {
 			return err
 		}
 		p.refreshIPs(worker, true)
@@ -2403,10 +2476,17 @@ func (p *Pool) SetWorkerAirplanePolicy(deviceID string, airplaneEnabled bool) *W
 }
 
 func (p *Pool) UpdateWorkerConfig(id string, cfg config.DeviceConfig, applyAll bool) bool {
+	if p.GetWorker(id) == nil {
+		return false
+	}
+	// Policy fields are replaced too: the same lock as the other config writers.
+	effects := &p.policyTransitionFor(id).effects
+	effects.Lock()
 	p.mu.Lock()
 	w := p.workers[id]
 	if w == nil {
 		p.mu.Unlock()
+		effects.Unlock()
 		return false
 	}
 	if applyAll {
@@ -2416,6 +2496,7 @@ func (p *Pool) UpdateWorkerConfig(id string, cfg config.DeviceConfig, applyAll b
 		w.Config.Name = cfg.Name
 	}
 	p.mu.Unlock()
+	effects.Unlock()
 
 	p.resolveAndApplyPolicy(w, "config_update")
 	return true
@@ -2540,10 +2621,42 @@ func (w *Worker) Rotate() (oldIP, newIP string, err error) {
 }
 
 func (w *Worker) StartNetwork() error {
+	return w.startNetwork(true)
+}
+
+// startNetwork connects data. The cellular registration it needs is waited for
+// here unless the caller already did, outside the locks it holds.
+func (w *Worker) startNetwork(ensureRegistration bool) error {
 	nc := w.NetworkController()
 	if w == nil || nc == nil {
 		return fmt.Errorf("network_not_available")
 	}
+	if err := w.beforeDataConnect(nc, w.configSnapshot()); err != nil {
+		return err
+	}
+	if ensureRegistration {
+		if w.QMICore != nil {
+			if err := w.EnsureQMIRegistration(context.Background(), true); err != nil {
+				return err
+			}
+		} else if w.MBIMCore != nil {
+			if err := w.EnsureMBIMRegistration(context.Background(), true); err != nil {
+				return err
+			}
+		}
+	}
+	if err := w.mapBeforeDataConnect(); err != nil {
+		return err
+	}
+	if err := nc.Connect(); err != nil {
+		return err
+	}
+	return w.afterDataConnect(nc)
+}
+
+// beforeDataConnect does what a data start checks and sets before it connects:
+// the Lebara UK RF lock and cfg's data config.
+func (w *Worker) beforeDataConnect(nc NetworkController, cfg config.DeviceConfig) error {
 	class, err := ClassifyWorkerLebaraUKForControl(context.Background(), w)
 	if err != nil {
 		return fmt.Errorf("识别 Lebara UK 射频策略失败: %w", err)
@@ -2552,7 +2665,7 @@ func (w *Worker) StartNetwork() error {
 		return ErrLebaraUKRFLocked
 	}
 	// Under the config lock: a background start connects data here.
-	configChanged, err := nc.ApplyNetworkConfig(w.configSnapshot())
+	configChanged, err := nc.ApplyNetworkConfig(cfg)
 	if err != nil {
 		return fmt.Errorf("应用数据网络配置失败: %w", err)
 	}
@@ -2561,24 +2674,27 @@ func (w *Worker) StartNetwork() error {
 			return fmt.Errorf("重配数据网络前断开旧承载失败: %w", err)
 		}
 	}
-	if w.QMICore != nil {
-		if err := w.EnsureQMIRegistration(context.Background(), true); err != nil {
-			return err
-		}
-	} else if w.MBIMCore != nil {
-		if err := w.EnsureMBIMRegistration(context.Background(), true); err != nil {
-			return err
-		}
+	return nil
+}
+
+// netifd may flush existing addresses when it creates a dynamic interface.
+// Map before Connect or the staged commit installs any host routes.
+func (w *Worker) mapBeforeDataConnect() error {
+	if err := w.Pool.ensureDynamicInterfaceMappingForConnect(context.Background(), w); err != nil {
+		return fmt.Errorf("%w: %w", errDataInterfaceMapping, err)
 	}
-	if err := nc.Connect(); err != nil {
-		return err
-	}
+	return nil
+}
+
+// afterDataConnect maps the connected data interface for OpenWrt; a failed
+// mapping takes the connection down again.
+func (w *Worker) afterDataConnect(nc NetworkController) error {
 	if w.Pool == nil {
 		return nil
 	}
 	if err := w.Pool.ensureDynamicInterfaceMapping(context.Background(), w); err != nil {
 		disconnectErr := nc.Disconnect()
-		return errors.Join(fmt.Errorf("OpenWrt 动态接口映射失败: %w", err), disconnectErr)
+		return errors.Join(fmt.Errorf("%w: %w", errDataInterfaceMapping, err), disconnectErr)
 	}
 	return nil
 }
@@ -2897,19 +3013,40 @@ func (p *Pool) PersistRuntimeState(worker *Worker) {
 }
 
 func (p *Pool) PersistIdentityState(worker *Worker) {
-	if worker == nil {
+	if target := p.persistIdentityBinding(worker); target != nil {
+		target.record(worker.getPhoneNumberWithContext(p.Context()))
+	}
+}
+
+type modemPhoneTarget struct {
+	deviceID, imsi, iccid string
+}
+
+func (target modemPhoneTarget) record(phone string) {
+	if phone = strings.TrimSpace(phone); phone == "" {
 		return
+	}
+	if err := db.RecordModemPhoneNumber(target.imsi, target.iccid, phone); err != nil {
+		logger.Warn(fmt.Sprintf("[%s] 更新调制解调器本机号码失败", target.deviceID), "err", err)
+	}
+}
+
+// Keep the device-to-SIM binding ordered with identity publication. Reading
+// the modem number is separate so it never needs a device transition lock.
+func (p *Pool) persistIdentityBinding(worker *Worker) *modemPhoneTarget {
+	if worker == nil {
+		return nil
 	}
 	if worker.generation != 0 && !p.workerLifecycleOwnerCurrent(workerLifecycleOwner{worker: worker, generation: worker.generation}) {
 		logger.Debug("忽略已退役 Worker 的 SIM 身份持久化", "device", worker.ID)
-		return
+		return nil
 	}
 
 	status := worker.ProjectDeviceStatus()
 	iccid := strings.TrimSpace(status.ICCID)
 	imsi := strings.TrimSpace(status.IMSI)
 	if iccid == "" {
-		return
+		return nil
 	}
 	imei := strings.TrimSpace(status.IMEI)
 	operator := strings.TrimSpace(status.Operator)
@@ -2918,27 +3055,23 @@ func (p *Pool) PersistIdentityState(worker *Worker) {
 		if operator == "" {
 			operator = strings.TrimSpace(status.NativeSPN)
 		}
-		if err := db.UpsertSIMCard(iccid, imsi, "", operator, nil); err != nil {
+		// Under the card's commit lock: the upsert can merge aliased policy rows.
+		if err := p.WithCardPolicyCommit(iccid, func() error { return db.UpsertSIMCard(iccid, imsi, "", operator, nil) }); err != nil {
 			logger.Warn(fmt.Sprintf("[%s] 更新 SIM 卡信息失败", worker.ID), "err", err)
 		}
-		return
+		return nil
 	}
 
 	if imei == "" {
 		logger.Warn(fmt.Sprintf("[%s] 无法同步设备 SIM 身份：IMEI 为空", worker.ID))
-		return
+		return nil
 	}
 
-	if err := db.UpsertSIMCard(iccid, imsi, "", operator, &imei); err != nil {
+	if err := p.WithCardPolicyCommit(iccid, func() error { return db.UpsertSIMCard(iccid, imsi, "", operator, &imei) }); err != nil {
 		logger.Warn(fmt.Sprintf("[%s] 更新 SIM 卡信息失败", worker.ID), "err", err)
 	}
 	if err := db.UpdateDeviceCurrentSIM(imei, &iccid); err != nil {
 		logger.Warn(fmt.Sprintf("[%s] 更新设备 SIM 关联失败", worker.ID), "err", err)
-	}
-	if phone := strings.TrimSpace(worker.getPhoneNumberWithContext(context.Background())); phone != "" {
-		if err := db.RecordModemPhoneNumber(imsi, iccid, phone); err != nil {
-			logger.Warn(fmt.Sprintf("[%s] 更新调制解调器本机号码失败", worker.ID), "err", err)
-		}
 	}
 
 	logger.Info(fmt.Sprintf("[%s] 设备 SIM 身份已同步到数据库", worker.ID),
@@ -2948,4 +3081,5 @@ func (p *Pool) PersistIdentityState(worker *Worker) {
 			}
 			return "none"
 		}())
+	return &modemPhoneTarget{deviceID: worker.ID, imsi: imsi, iccid: iccid}
 }

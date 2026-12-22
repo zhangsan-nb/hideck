@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { setLocale } from '../src/i18n/index.ts'
 import { createPinia, setActivePinia } from 'pinia'
 import { phoneService, type PhoneCall, type PhoneEvent, type PhoneRecord } from '../src/services/phone'
 import { usePhoneStore } from '../src/stores/phone'
 import {
+  formatCallTime,
   normalizeCallOwnership,
   phoneCallStatusLabel,
   phoneErrorMessage,
@@ -121,6 +123,33 @@ test('applies call_ended after the event stream restarts with lower ids', () => 
   assert.equal(store.calls.length, 0)
   assert.equal(store.lastEventId, 1)
   assert.equal(store.isCallEnding('call-1'), false)
+})
+
+test('accepts a reused first event ID after reconnect and deduplicates within that stream', async () => {
+  await withRefreshServices(async () => [], async () => {
+    setActivePinia(createPinia())
+    const store = usePhoneStore()
+    store.lastEventId = 1
+    const original = phoneService.events
+    const delivered = deferred<number>()
+    phoneService.events = async (cursor, signal, emit, open) => {
+      await open!(0)
+      const ringing = call('', { direction: 'inbound', status: 'ringing' })
+      emit({ ...event(1, ringing), type: 'incoming_call' })
+      emit(event(1, call('duplicate')))
+      delivered.resolve(cursor)
+      await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+    }
+    try {
+      store.startEventStream()
+      assert.equal(await delivered.promise, 1)
+      assert.equal(store.calls.length, 1)
+      assert.equal(store.calls[0].status, 'ringing')
+    } finally {
+      store.dispose()
+      phoneService.events = original
+    }
+  })
 })
 
 test('does not let an in-flight active snapshot overwrite a newer SSE state', async () => {
@@ -435,4 +464,58 @@ test('refreshes ringing outbound media but leaves an unclaimed incoming call una
   assert.equal(shouldRefreshCallMedia(call('', { direction: 'inbound', status: 'ringing' }), 'new'), false)
   assert.equal(shouldRefreshCallMedia(call('old', { direction: 'inbound', status: 'ringing' }), 'new'), true)
   assert.equal(shouldRefreshCallMedia(call('new'), 'new'), false)
+})
+
+test('phone status and timestamps follow locale switches', () => {
+  const active = call('browser-a')
+  const timestamp = active.started_at
+  const options = { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' } as const
+  try {
+    setLocale('en')
+    assert.equal(phoneCallStatusLabel(active), 'On call')
+    assert.equal(formatCallTime(timestamp), new Intl.DateTimeFormat('en-US', options).format(new Date(timestamp)))
+    setLocale('zh-CN')
+    assert.equal(phoneCallStatusLabel(active), '通话中')
+    assert.equal(formatCallTime(timestamp), new Intl.DateTimeFormat('zh-CN', options).format(new Date(timestamp)))
+  } finally {
+    setLocale('zh-CN')
+  }
+})
+
+test('an empty active response clears a stale call even when history fails', async () => {
+  await withRefreshServices(async () => [], async () => {
+    setActivePinia(createPinia())
+    const store = usePhoneStore()
+    store.calls = [call('old', { status: 'calling' })]
+    store.mediaId = 'old'
+    store.lease = 'lease'
+    store.endingCallIds = ['call-1']
+    phoneService.history = async () => { throw new Error('history unavailable') }
+    await assert.rejects(store.refresh(), /history unavailable/)
+    assert.equal(store.currentCall, undefined)
+    assert.deepEqual(store.endingCallIds, [])
+    assert.equal(store.lease, '')
+  })
+})
+
+test('resume supersedes an older request and disposal invalidates a pending response', async () => {
+  const pending = deferred<PhoneCall[]>()
+  await withRefreshServices(() => pending.promise, async () => {
+    setActivePinia(createPinia())
+    const store = usePhoneStore()
+    store.calls = [call('old')]
+    const first = store.refreshActiveCalls()
+    phoneService.active = async () => []
+    assert.equal(await store.syncActiveCalls(), true)
+    pending.resolve([call('old')])
+    await first
+    assert.equal(store.currentCall, undefined)
+    const late = deferred<PhoneCall[]>()
+    phoneService.active = () => late.promise
+    const resume = store.syncActiveCalls()
+    store.dispose()
+    late.resolve([call('late')])
+    assert.equal(await resume, false)
+    assert.equal(store.currentCall, undefined)
+  })
 })

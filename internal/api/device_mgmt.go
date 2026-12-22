@@ -401,6 +401,7 @@ type deviceMgmtOverviewLiteItem struct {
 	AudioDevice            string                            `json:"audio_device,omitempty"`
 	LocalPhone             string                            `json:"local_phone,omitempty"`
 	E911SetupAvailable     bool                              `json:"e911_setup_available,omitempty"`
+	RedPocketNetwork       string                            `json:"red_pocket_network,omitempty"`
 	ActiveESIMProfileName  string                            `json:"active_esim_profile_name,omitempty"`
 	RFLock                 string                            `json:"rf_lock,omitempty"`
 	LebaraIdentityStatus   string                            `json:"lebara_identity_status,omitempty"`
@@ -715,6 +716,7 @@ func (s *Server) buildOverviewLiteItemFromWorkerWithModem(w *device.Worker, cfg 
 		AudioDevice:            cfg.AudioDevice,
 		LocalPhone:             overviewLocalPhone(effectiveOverviewIMSI(w, status), strings.TrimSpace(status.ICCID)),
 		E911SetupAvailable:     e911.SetupAvailable(modemStatus),
+		RedPocketNetwork:       w.RedPocketVoWiFiTemplate(status).Network,
 		SMSEnabled:             cfg.SMSEnabled,
 		NetworkEnabled:         cfg.NetworkEnabled,
 		PhoneMode:              overviewPhoneMode(cfg.PhoneMode),
@@ -1420,27 +1422,58 @@ func flightModeSuccessMessage(enabled bool) string {
 	return "飞行模式已关闭"
 }
 
-func setWorkerFlightMode(ctx context.Context, worker *device.Worker, flightModeEnabled bool) (operatingMode int, flightMode bool, err error) {
-	targetMode := backend.ModeOnline
-	expectedMode := int(backend.ModeOnline)
-	if flightModeEnabled {
-		targetMode = backend.ModeRFOff
-		expectedMode = int(backend.ModeRFOff)
-	}
+const (
+	// flightModeReadbackTries 是切换飞行模式后读回 operating mode 的最大次数。
+	flightModeReadbackTries = 3
+)
 
-	if worker.Backend != nil {
-		if err := worker.Backend.SetOperatingMode(ctx, targetMode); err != nil {
-			return 0, false, err
+// flightModeReadbackInterval 是两次读回之间的间隔：模组把 CFUN 真正落下去需要
+// 几百毫秒，SetOperatingMode 返回成功不代表立刻能读到新值。做成变量便于测试。
+var flightModeReadbackInterval = 300 * time.Millisecond
+
+func setWorkerFlightMode(ctx context.Context, worker *device.Worker, enabled bool) (int, bool, error) {
+	if worker.Backend == nil {
+		return 0, false, errors.New("设备后端未初始化，无法切换飞行模式")
+	}
+	target := backend.ModeOnline
+	if enabled {
+		target = backend.ModeRFOff
+	}
+	if err := worker.Backend.SetOperatingMode(ctx, target); err != nil {
+		return 0, false, err
+	}
+	return verifyFlightMode(ctx, worker, target)
+}
+
+// Acknowledging the write does not confirm the radio has changed mode.
+func verifyFlightMode(ctx context.Context, worker *device.Worker, target backend.OperatingMode) (int, bool, error) {
+	var lastErr error
+	var mode int
+	var flight bool
+	for attempt := 0; attempt < flightModeReadbackTries; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return mode, flight, ctx.Err()
+			case <-time.After(flightModeReadbackInterval):
+			}
 		}
-		opMode, err := worker.Backend.GetOperatingMode(ctx)
+		observed, err := worker.Backend.GetOperatingMode(ctx)
+		if ctx.Err() != nil {
+			return mode, flight, ctx.Err()
+		}
 		if err != nil {
-			return expectedMode, isFlightModeEnabled(expectedMode), nil
+			lastErr = fmt.Errorf("读取射频状态失败: %w", err)
+			continue
 		}
-		operatingMode = int(opMode)
-		return operatingMode, isFlightModeEnabled(operatingMode), nil
+		mode = int(observed)
+		flight = isFlightModeEnabled(mode)
+		if observed == target || (target == backend.ModeRFOff && flight) {
+			return mode, flight, nil
+		}
+		lastErr = fmt.Errorf("射频状态与目标不一致（目标 %d，实测 %d）", target, observed)
 	}
-
-	return 0, false, fmt.Errorf("设备后端未初始化，无法切换飞行模式")
+	return mode, flight, lastErr
 }
 
 type updateDeviceRequest struct {
@@ -2170,6 +2203,40 @@ func esimDeleteHTTPStatus(err error) int {
 	}
 }
 
+func (s *Server) profileChangeManager(c businessContext, id string) *esim.Manager {
+	if s.pool.IsESIMSwitching(id) {
+		respondEsimSwitching(c)
+		return nil
+	}
+	worker := s.pool.GetWorker(id)
+	if worker == nil || worker.EsimMgr == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "设备或esim管理器未找到"})
+		return nil
+	}
+	return worker.EsimMgr
+}
+
+// Another caller can start a switch between the API check and the device lease.
+func respondProfileChangeConflict(c businessContext, reason string, err error) bool {
+	switch {
+	case errors.Is(err, device.ErrESIMSwitching):
+		respondEsimSwitching(c)
+	case isEsimBusyError(err):
+		respondEsimBusy(c, reason, err)
+	default:
+		return false
+	}
+	return true
+}
+
+// A profile change must not be replayed by clients that retry ESIM_BUSY.
+func respondEsimSwitching(c businessContext) {
+	c.JSON(http.StatusConflict, gin.H{
+		"code":  "ESIM_SWITCHING",
+		"error": "设备正在切换 SIM，请等待本次切换完成后再操作",
+	})
+}
+
 func respondEsimBusy(c businessContext, reason string, err error) {
 	respondEsimRetryableConflict(c, esimRetryableConflict{
 		Reason: reason,
@@ -2375,10 +2442,8 @@ func (s *Server) useEsimSwitchProfile(c businessContext) {
 	}
 	releaseMutation := s.pool.AcquireManagedDeviceMutation(id)
 	defer releaseMutation()
-
-	worker := s.pool.GetWorker(id)
-	if worker == nil || worker.EsimMgr == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "设备或esim管理器未找到"})
+	manager := s.profileChangeManager(c, id)
+	if manager == nil {
 		return
 	}
 
@@ -2386,10 +2451,9 @@ func (s *Server) useEsimSwitchProfile(c businessContext) {
 	ctx, cancel := context.WithTimeout(context.Background(), esimProfileActionTimeout)
 	defer cancel()
 
-	result, err := worker.EsimMgr.SwitchProfileWithResult(ctx, req.ICCID, req.AIDHex)
+	result, err := manager.SwitchProfileWithResult(ctx, req.ICCID, req.AIDHex)
 	if err != nil {
-		if isEsimBusyError(err) {
-			respondEsimBusy(c, "switch_profile", err)
+		if respondProfileChangeConflict(c, "switch_profile", err) {
 			return
 		}
 		if esim.ClassifySwitchProfileError(err) == esim.SwitchProfileErrorCATBusy {
@@ -2450,23 +2514,20 @@ func (s *Server) useEsimDisableProfile(c businessContext) {
 	id := deviceIDParam(c)
 	releaseMutation := s.pool.AcquireManagedDeviceMutation(id)
 	defer releaseMutation()
-
-	worker := s.pool.GetWorker(id)
-	if worker == nil || worker.EsimMgr == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "设备或esim管理器未找到"})
+	manager := s.profileChangeManager(c, id)
+	if manager == nil {
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(businessRequestContext(c), esimProfileActionTimeout)
 	defer cancel()
-	err := esimDisableExec(worker.EsimMgr.DisableProfile, esimDisableOperation{
+	err := esimDisableExec(manager.DisableProfile, esimDisableOperation{
 		Context: ctx,
 		ICCID:   req.ICCID,
 		AIDHex:  req.AIDHex,
 	})
 	if err != nil {
-		if isEsimBusyError(err) {
-			respondEsimBusy(c, "disable_profile", err)
+		if respondProfileChangeConflict(c, "disable_profile", err) {
 			return
 		}
 		if esim.ClassifyDisableProfileError(err) == esim.DisableProfileErrorCATBusy {
@@ -3016,8 +3077,8 @@ func (s *Server) useDeviceMgmtSetFlightMode(c businessContext) {
 
 	// 卡策略持久化是硬件动作的前置条件，避免数据库与真实射频状态悄悄分叉。
 	// 蜂窝软件电话与飞行可以并存：只关射频和流量，电话策略保持。
-	if _, _, err := s.patchCardPolicyForDevice(id, func(p *db.CardPolicy) {
-		applyAirplaneToCardPolicy(p, flightModeEnabled)
+	if _, _, err := s.patchCardPolicyFieldsForDevice(id, func(p *db.CardPolicy) ([]string, error) {
+		return applyAirplaneToCardPolicy(p, flightModeEnabled), nil
 	}); err != nil {
 		writeCardPolicyMutationError(c, err)
 		return

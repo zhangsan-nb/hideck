@@ -48,7 +48,7 @@ const DebugPanel = defineAsyncComponent(() => import('../components/DebugPanel.v
 
 const { locale, setLocale } = useLocale()
 const localeHint = computed(() => (locale.value === 'en' ? t('locale.switchToZh') : t('locale.switchToEn')))
-const localeMark = computed(() => (locale.value === 'en' ? '中' : 'EN'))
+const localeMark = computed(() => (locale.value === 'en' ? t('shell.localeSwitch.zhMark') : 'EN'))
 function toggleLocale() {
   setLocale(nextLocale(locale.value))
 }
@@ -108,7 +108,15 @@ function onKeydown(e: KeyboardEvent) {
   }
 }
 
+function resumePhone(event: Event) {
+  if (document.visibilityState !== 'visible') return
+  if (event.type === 'pageshow' && !(event as PageTransitionEvent).persisted) return
+  void phone.syncActiveCalls()
+}
+
 onMounted(() => {
+  document.addEventListener('visibilitychange', resumePhone)
+  window.addEventListener('pageshow', resumePhone)
   syncIsMobile()
   window.addEventListener('resize', syncIsMobile, { passive: true })
 
@@ -120,6 +128,8 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  document.removeEventListener('visibilitychange', resumePhone)
+  window.removeEventListener('pageshow', resumePhone)
   window.removeEventListener('resize', syncIsMobile)
   window.removeEventListener('keydown', onKeydown)
   phone.dispose()
@@ -162,7 +172,7 @@ const activeMenuItem = computed(() => menuItems.value.find((item) => item.index 
         <div class="sidebar-brand-icon">H</div>
         <div v-if="!effectiveCollapsed" class="ml-3 min-w-0">
           <div class="sidebar-brand-title">HiDeck</div>
-          <div class="sidebar-brand-subtitle">MODEM CONTROL</div>
+          <div class="sidebar-brand-subtitle">{{ t('shell.display.modemControl') }}</div>
         </div>
       </div>
 
@@ -213,7 +223,7 @@ const activeMenuItem = computed(() => menuItems.value.find((item) => item.index 
           <div class="sidebar-brand-icon">H</div>
           <div class="ml-3 min-w-0">
             <div class="sidebar-brand-title">HiDeck</div>
-            <div class="sidebar-brand-subtitle">MODEM CONTROL</div>
+            <div class="sidebar-brand-subtitle">{{ t('shell.display.modemControl') }}</div>
           </div>
         </div>
 
@@ -276,7 +286,7 @@ const activeMenuItem = computed(() => menuItems.value.find((item) => item.index 
       <el-main class="app-main px-4 pb-6 sm:px-7 sm:pb-8 overflow-auto">
         <div class="main-inner mx-auto w-full">
           <router-view v-slot="{ Component, route: r }">
-            <ErrorBoundary v-if="Component" title="页面渲染失败">
+            <ErrorBoundary v-if="Component" :title="t('shell.errorBoundary.title')">
               <component :is="Component" :key="r.fullPath" />
             </ErrorBoundary>
             <LoadingScreen v-else :title="t('common.loadingPage')" :subtitle="t('common.loadingPageHint')" />

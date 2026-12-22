@@ -1,3 +1,4 @@
+import { t } from '../i18n'
 import { defineStore } from 'pinia'
 import { phoneService, type PhoneCall, type PhoneDevice, type PhoneEvent, type PhoneRecord } from '../services/phone'
 import { PhoneEventListener } from '../services/phone-event-listener'
@@ -13,6 +14,7 @@ const ACTIVE_STATUSES = new Set(['calling', 'ringing', 'waiting', 'connected'])
 export type PhoneMediaMode = 'none' | 'listen-only' | 'two-way'
 
 type PhoneState = {
+  sessionRevision: number
   initialized: boolean
   loading: boolean
   devices: PhoneDevice[]
@@ -39,6 +41,7 @@ let eventListener: PhoneEventListener | null = null
 
 export const usePhoneStore = defineStore('phone', {
   state: (): PhoneState => ({
+    sessionRevision: 0,
     initialized: false,
     loading: false,
     devices: [],
@@ -87,25 +90,26 @@ export const usePhoneStore = defineStore('phone', {
       this.loading = true
       this.restoreControl()
       this.ensureMediaController()
+      const session = ++this.sessionRevision
       try {
-        const [devices, calls, history] = await Promise.all([
-          phoneService.devices(),
-          phoneService.active(this.lease),
-          phoneService.history()
-        ])
-        this.devices = devices
-        this.applyCallsSnapshot(calls)
-        this.history = history
+        await this.refresh()
       } catch (error) {
-        this.error = phoneErrorMessage(error, '电话服务加载失败')
-      } finally {
-        this.loading = false
+        if (this.sessionRevision === session) this.error = phoneErrorMessage(error, t('calls.store.loadFailed'))
       }
+      if (this.sessionRevision !== session) return
+      this.loading = false
       this.startEventStream()
       this.startClock()
     },
 
     dispose() {
+      this.sessionRevision += 1
+      this.callsSnapshotSequence += 1
+      this.calls = []
+      this.history = []
+      this.devices = []
+      this.lastEventId = 0
+      this.loading = false
       this.listening = false
       eventListener?.stop()
       eventListener = null
@@ -120,17 +124,37 @@ export const usePhoneStore = defineStore('phone', {
     },
 
     async refresh() {
-      const callsRevision = this.callsRevision
-      const snapshotSequence = ++this.callsSnapshotSequence
-      const [devices, calls, history] = await Promise.all([
-        phoneService.devices(), phoneService.active(this.lease), phoneService.history()
-      ])
+      await Promise.all([this.refreshActiveCalls(), this.refreshDetails()])
+    },
+
+    async refreshDetails() {
+      const session = this.sessionRevision
+      const [devices, history] = await Promise.all([phoneService.devices(), phoneService.history()])
+      if (this.sessionRevision !== session) return
       this.devices = devices
-      if (callsRevision === this.callsRevision && snapshotSequence === this.callsSnapshotSequence) {
-        this.applyCallsSnapshot(calls)
-        this.endingCallIds = this.endingCallIds.filter((callId) => calls.some((call) => call.call_id === callId))
-      }
       this.history = history
+    },
+
+    async refreshActiveCalls() {
+      const revision = this.callsRevision
+      const sequence = ++this.callsSnapshotSequence
+      const calls = await phoneService.active(this.lease)
+      if (revision !== this.callsRevision || sequence !== this.callsSnapshotSequence) return false
+      const owned = this.mediaId && this.calls.some(call => call.media_id === this.mediaId)
+      this.applyCallsSnapshot(calls)
+      if (owned && !calls.some(call => call.media_id === this.mediaId)) this.releaseMedia()
+      this.endingCallIds = this.endingCallIds.filter((id) => calls.some((call) => call.call_id === id))
+      return true
+    },
+
+    async syncActiveCalls() {
+      const session = this.sessionRevision
+      try {
+        return await this.refreshActiveCalls()
+      } catch (error) {
+        if (this.sessionRevision === session) this.eventError = phoneErrorMessage(error, t('calls.store.syncFailed'))
+        return false
+      }
     },
 
     applyCallsSnapshot(calls: PhoneCall[]) {
@@ -193,7 +217,7 @@ export const usePhoneStore = defineStore('phone', {
     ) {
       this.error = ''
       if (this.calls.some((call) => ACTIVE_STATUSES.has(call.status) && !call.read_only)) {
-        throw new Error('当前浏览器已有一通活动电话')
+        throw new Error(t('calls.store.alreadyActive'))
       }
       const media = mode === 'two-way'
         ? await this.prepareMedia()
@@ -254,8 +278,8 @@ export const usePhoneStore = defineStore('phone', {
 
     async sendDTMF(digit: string) {
       const call = this.currentCall
-      if (!call) throw new Error('当前没有活动电话')
-      if (!this.canSendDTMF) throw new Error('当前通话不可发送按键，请确认通话已接通且由本页面控制')
+      if (!call) throw new Error(t('calls.store.noActiveCall'))
+      if (!this.canSendDTMF) throw new Error(t('calls.store.cannotSendDtmf'))
       await phoneService.dtmf(call.call_id, digit, this.lease)
     },
 
@@ -317,7 +341,7 @@ export const usePhoneStore = defineStore('phone', {
         this.saveControl()
         return prepared
       } catch (error) {
-        this.error = phoneErrorMessage(error, '听筒和麦克风启用失败')
+        this.error = phoneErrorMessage(error, t('calls.store.mediaEnableFailed'))
         throw error
       }
     },
@@ -355,8 +379,8 @@ export const usePhoneStore = defineStore('phone', {
       this.callsRevision += 1
     },
 
-    handleEvent(event: PhoneEvent) {
-      if (event.id === this.lastEventId) return
+    handleEvent(event: PhoneEvent, firstOnStream = false) {
+      if (!firstOnStream && event.id === this.lastEventId) return
       this.lastEventId = event.id
       const ended = event.type === 'call_ended' || !ACTIVE_STATUSES.has(event.call.status)
       if (ended) this.removeCall(event.call.call_id)
@@ -368,29 +392,40 @@ export const usePhoneStore = defineStore('phone', {
       } else if (event.type === 'recording_ready' || event.type === 'recording_failed') {
         void this.reloadHistory()
       } else if (event.type === 'media_disconnected' && event.call.media_id === this.mediaId) {
-        this.error = '浏览器媒体连接已断开，请在 15 秒内恢复听筒，否则电话将自动挂断'
+        this.error = t('calls.store.mediaDisconnected')
       }
     },
 
     startEventStream() {
       if (this.listening) return
       this.listening = true
+      const session = this.sessionRevision
+      let firstOnStream = false
       eventListener = new PhoneEventListener({
         cursor: () => this.lastEventId,
-        onEvent: (event) => this.handleEvent(event),
+        onEvent: (event) => {
+          if (this.sessionRevision !== session) return
+          this.handleEvent(event, firstOnStream)
+          firstOnStream = false
+        },
         onError: (message) => {
           this.eventError = message
           void this.refresh().catch((error) => {
             this.eventError = phoneErrorMessage(error, message)
           })
         },
-        onOpen: async () => {
+        onOpen: async (backlogEnd) => {
+          if (this.sessionRevision !== session) return false
+          // The server filters the cursor on subscribe. After a restart its
+          // first live event can reuse the previous stream's last ID.
+          firstOnStream = true
           this.eventError = ''
-          try {
-            await this.refresh()
-          } catch (error) {
-            this.eventError = phoneErrorMessage(error, '电话状态同步失败')
-          }
+          void this.refreshDetails().catch((error) => {
+            if (this.sessionRevision === session) this.eventError = phoneErrorMessage(error, t('calls.store.syncFailed'))
+          })
+          if (!await this.syncActiveCalls()) return false
+          if (backlogEnd) this.lastEventId = backlogEnd
+          return true
         }
       })
       eventListener.start()
@@ -400,13 +435,13 @@ export const usePhoneStore = defineStore('phone', {
       try {
         this.history = await phoneService.history()
       } catch (error) {
-        this.error = phoneErrorMessage(error, '最近通话加载失败')
+        this.error = phoneErrorMessage(error, t('calls.store.historyLoadFailed'))
       }
     },
 
     async deleteHistory(ids: number[]) {
       const selected = [...new Set(ids.filter((id) => Number.isSafeInteger(id) && id > 0))]
-      if (!selected.length) throw new Error('请选择要删除的通话记录')
+      if (!selected.length) throw new Error(t('calls.store.selectRecords'))
       const deleted = await phoneService.deleteHistory(selected)
       const selectedIDs = new Set(selected)
       this.history = this.history.filter((record) => !selectedIDs.has(record.id))

@@ -18,7 +18,8 @@ type Controller struct {
 	provision      *Provisioner
 	audio          *AudioRuntime
 	media          mediaTable
-	openPCM        func(context.Context, string) (PCMPort, error)
+	openPCM        func(context.Context, string, pcmFormat) (PCMPort, error)
+	usbFormat      func(string) pcmFormat
 	lteWait        time.Duration
 	imsWait        time.Duration
 	mu             sync.Mutex
@@ -84,7 +85,7 @@ func NewController(host Host) *Controller {
 }
 
 func NewControllerWithBackup(host Host, backupDir string) *Controller {
-	c := &Controller{host: host, openPCM: openCallSoundCard, sess: make(map[string]*session), locks: make(map[string]*sync.Mutex)}
+	c := &Controller{host: host, openPCM: openCallSoundCard, usbFormat: readUSBFormat, sess: make(map[string]*session), locks: make(map[string]*sync.Mutex)}
 	c.provision = NewProvisioner(host, &FileStore{Dir: backupDir})
 	return c
 }
@@ -148,8 +149,17 @@ func (c *Controller) EnableChecked(ctx context.Context, request EnableRequest) e
 		if _, err := execAT(c.host, deviceID, COPSNumericFormatCommand()); err != nil {
 			logger.Debug("AT+COPS=3,2 失败，继续用当前 COPS 格式", "device", deviceID, "err", err)
 		}
-		if err := c.waitLTE(ctx, deviceID); err != nil {
-			return c.fail(deviceID, err)
+		lteErr := c.waitLTE(ctx, deviceID)
+		// The LTE wait is slow: the request may have gone stale meanwhile, whether
+		// the wait succeeded or not. A stale request fails nothing, as before the
+		// session was installed: whoever made it stale decides the session next.
+		if request.Validate != nil {
+			if err := request.Validate(); err != nil {
+				return err
+			}
+		}
+		if lteErr != nil {
+			return c.fail(deviceID, lteErr)
 		}
 		if err := c.provisionConfig(ctx, deviceID); err != nil {
 			return err

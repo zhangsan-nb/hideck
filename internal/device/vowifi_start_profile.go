@@ -46,6 +46,11 @@ func (p *Pool) buildVoWiFiStartProfile(ctx context.Context, worker *Worker, trac
 	if err != nil {
 		return identity.Profile{}, err
 	}
+	// Only this successful live read may advance the IMSI for this start.
+	// The card, generation and switch epoch still belong to the original request.
+	if persistIdentity {
+		owner.imsi = imsi
+	}
 	if !persistIdentity && db.DB != nil {
 		// The cache can already match the card while the database does not: an
 		// earlier write failed, or a status refresh updated only the cache after
@@ -266,6 +271,14 @@ func buildVoWiFiRawProfile(profile identity.Profile) identity.Profile {
 
 func resolveVoWiFiProfileMCCMNC(ctx context.Context, worker *Worker, status modem.DeviceStatus, imsi, traceID string) (mcc, mnc, source string) {
 	imsi = strings.TrimSpace(imsi)
+	// Some readers omit the home PLMN or truncate the three-digit US MNC.
+	// Use the live IMSI only with the matching card's network and brand.
+	if strings.TrimSpace(status.IMSI) == imsi {
+		if rp := worker.RedPocketVoWiFiTemplate(status); rp.Network != "" {
+			cacheVoWiFiProfileMCCMNC(worker, "310", rp.MNC)
+			return "310", rp.MNC, "red_pocket_" + strings.ToLower(rp.Network)
+		}
+	}
 	if worker != nil && worker.Backend != nil {
 		if liveMCC, liveMNC, err := worker.Backend.GetNativeMCCMNC(ctx); err == nil {
 			liveMCC = strings.TrimSpace(liveMCC)
